@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+instances:
+- url: https://megatron-bridge.docs.buildwithfern.com/nemo/megatron-bridge
+  custom-domain: docs.nvidia.com/nemo/megatron-bridge
+title: Megatron Bridge
+global-theme: nvidia
+logo:
+  href: /nemo/megatron-bridge/latest
+  right-text: Megatron Bridge
+navbar-links:
+- type: github
+  value: https://github.com/NVIDIA-NeMo/Megatron-Bridge
+experimental:
+  basepath-aware: true
+versions:
+- display-name: 0.4.2 (latest) · 26.04.01
+  path: versions/latest.yml
+  slug: latest
+- display-name: nightly
+  path: versions/nightly.yml
+  slug: nightly
+
+redirects:
+# Unpublished guides remain in GitHub; send bookmarks to Supported Models.
+# The catalog landing page exists in nightly, not in the frozen default version.
+- source: /nemo/megatron-bridge/supported-models/nemotron/nemotron-3-5-super-vl
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/nightly/supported-models/nemotron/nemotron-3-5-super-vl
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/supported-models/nemotron/nemotron-3-5-super-text-only
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/nightly/supported-models/nemotron/nemotron-3-5-super-text-only
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/models/nemotron/nemotron3.5-super-vl.html
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/nightly/models/nemotron/nemotron3.5-super-vl.html
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/models/nemotron/nemotron3.5-super-vl-text-only.html
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
+- source: /nemo/megatron-bridge/nightly/models/nemotron/nemotron3.5-super-vl-text-only.html
+  destination: /nemo/megatron-bridge/nightly/supported-models/supported-models
