@@ -1,0 +1,9 @@
+{
+  "datasets": [
+    {
+      "name": "sft-vai-1.4-30b-p1-512k",
+      "path": "/workspace/storage-shared/nlp/datasets/POST-TRAINING/SFT/sft-4-vai-14-30b/**/*.jsonl",
+      "weight": 1.0
+    }
+  ]
+}

@@ -1,0 +1,50 @@
+/usr/local/lib/python3.12/dist-packages/cosmos_xenna/pipelines/private/resources.py:39: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+  import pynvml
+execution_mode='auto': could not query Ray cluster (ConnectionError: Could not find any running Ray instance. Please specify the one to connect to by setting `--address` flag or `RAY_ADDRESS` environment variable.); defaulting to STREAMING
+2026-12-15 18:00:13.471 | INFO     | cosmos_xenna.pipelines.private.pipelines:run_pipeline:474 - PipelineSpec:
+  config: PipelineConfig(execution_mode=<ExecutionMode.BATCH: 1>, num_setup_attempts_python=1, num_run_attempts_python=1, max_setup_failure_percentage=None, ignore_failures=False, reset_workers_on_failure=False, slots_per_actor=2, enable_work_stealing=False, max_tasks_to_poll_per_chunk=8, worker_max_lifetime_m=0, worker_restart_interval_m=1, logging_interval_s=60, failures_return_nones=False, return_last_stage_outputs=False, serving_drain_on_close=False, serving_drain_timeout_s=None, actor_pool_verbosity_level=<VerbosityLevel.INFO: 1>, monitoring_verbosity_level=<VerbosityLevel.INFO: 1>, mode_specific=None, log_worker_allocation_layout=False, cpu_allocation_percentage=0.95, clear_cuda_visible_devices_on_cpu_actors=True)
+  job_info: None
+  serving_queues: None
+  Stage 0:
+   class_name: PlanStage
+   required_resources: Resources(cpus=0.5, gpus=0, is_spmd=false)
+      num_workers: 1
+      num_workers_per_node: None
+      num_setup_attempts_python: 1
+      num_run_attempts_python: 1
+      ignore_failures: False
+      reset_workers_on_failure: False
+      slots_per_actor: 2
+      worker_max_lifetime_m: 0
+      worker_restart_interval_m: 1
+      max_setup_failure_percentage: None
+      over_provision_factor: None
+  Stage 1:
+   class_name: DownloadStage
+   required_resources: Resources(cpus=0.5, gpus=0, is_spmd=false)
+      num_workers: None
+      num_workers_per_node: 1
+      num_setup_attempts_python: 1
+      num_run_attempts_python: 1
+      ignore_failures: False
+      reset_workers_on_failure: False
+      slots_per_actor: 2
+      worker_max_lifetime_m: 0
+      worker_restart_interval_m: 1
+      max_setup_failure_percentage: None
+      over_provision_factor: None
+  Stage 2:
+   class_name: PackedSftParquetStage
+   required_resources: Resources(cpus=4, gpus=0, is_spmd=false)
+      num_workers: None
+      num_workers_per_node: None
+      num_setup_attempts_python: 1
+      num_run_attempts_python: 1
+      ignore_failures: False
+      reset_workers_on_failure: False
+      slots_per_actor: 1
+      worker_max_lifetime_m: 0
+      worker_restart_interval_m: 1
+      max_setup_failure_percentage: None
+      over_provision_factor: None
+

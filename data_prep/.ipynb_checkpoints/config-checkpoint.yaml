@@ -1,0 +1,61 @@
+blend_path: ${oc.env:SFT_BLEND_JSON}
+output_dir: ${oc.env:SFT_DATA_OUT}
+
+# Lưu ý: số này áp dụng cho MỖI dataset/domain trong blend.json.
+num_shards: 1024
+
+tokenizer:
+  model: ${oc.env:SFT_HF_MODEL_DIR}
+  add_bos: false
+  add_eos: true
+
+pack_size: 524288
+
+algorithm: first_fit_shuffle 
+seed: 42
+
+# Mỗi packed row 256K chiếm khoảng 1.25 MiB raw chỉ tính
+# input_ids int32 + loss_mask uint8.
+parquet_row_group_size: 64
+parquet_compression: snappy
+
+train_ratio: 0.98
+valid_ratio: 0.01
+test_ratio: 0.01
+
+chat_template: lightning35
+messages_field: messages
+tools_field: tools
+
+used_in_filter: null
+used_in_field: used_in
+
+# Tránh tokenize/spool một sample quá 256K rồi cuối cùng vẫn bị truncate.
+max_doc_tokens: 524288
+
+sample: null
+sample_seed: 42
+force: false
+config_name: local-512k
+
+# Batch ổn định hơn khi lượng intermediate data rất lớn.
+execution_mode: batch
+
+plan:
+  planner_cpus: 0.5
+
+download:
+  batch_size: 64
+  stage_cpus: 0.5
+  hf_xet_high_performance: false
+  hf_xet_concurrent_range_gets: 1
+  max_retries: 1
+  timeout_sec: 30
+
+tokenization:
+  # Đây vừa là CPU reservation vừa được code coi như proxy cho memory.
+  cpus_per_worker: 4
+
+observability:
+  pipeline_logging_interval_s: 30
+  wandb_log_pipeline_stats: false
