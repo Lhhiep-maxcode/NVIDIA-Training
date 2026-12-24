@@ -36,6 +36,10 @@ model:
   mtp_hybrid_override_pattern: null
 
   calculate_per_token_loss: true
+  # The router's auxiliary objective has token-based scaling; sample-level LM
+  # normalization requires disabling it until a separate scaling is provided.
+  moe_aux_loss_coeff: 0.0
+  moe_z_loss_coeff: null
 
   moe_token_dispatcher_type: alltoall
   moe_flex_dispatcher_backend: null
@@ -47,6 +51,7 @@ tokenizer:
 dataset:
   lightning35_packed_sft_dir: ${oc.env:SFT_DATA_DIR}
   seq_length: 524288
+  packed_loss_normalization: sample  # token (default) or sample
 
   packed_sequence_specs:
       packed_sequence_size: 524288

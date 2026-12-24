@@ -43,6 +43,7 @@ def masked_next_token_loss(
     output_tensor: torch.Tensor | Tuple[torch.Tensor],
     check_for_nan_in_loss: bool = True,
     check_for_spiky_loss: bool = False,
+    normalizer_count: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, tuple[torch.Tensor, torch.Tensor]]]:
     """Loss function.
 
@@ -51,11 +52,12 @@ def masked_next_token_loss(
         output_tensor: The tensor with the losses. For LLaVAModel, this is a tuple of (losses, new_loss_mask)
         check_for_nan_in_loss: Whether to check for NaN values in the loss
         check_for_spiky_loss: Whether to check for spiky loss values
+        normalizer_count: Optional count used to normalize the global gradient and reported loss.
 
     Returns:
         tuple containing:
         - The loss scalar for this micro-batch
-        - The number of non-padded tokens in this microbatch
+        - The normalization count: supervised tokens by default, or supervised samples
         - A dict containing reporting metrics on the loss and number of tokens across
           the data parallel ranks
     """
@@ -99,7 +101,12 @@ def masked_next_token_loss(
             fatal=False,
         )
 
-    num_tokens = loss_mask.sum().clone().detach().to(torch.int)
+    # MCore calls this num_tokens, but uses it as the global gradient divisor.
+    num_tokens = (
+        loss_mask.sum().clone().detach().to(torch.int)
+        if normalizer_count is None
+        else normalizer_count.reshape(()).detach().to(device=loss.device, dtype=torch.int)
+    )
     reporting_loss = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
 
     return (loss, num_tokens, {"lm loss": reporting_loss})

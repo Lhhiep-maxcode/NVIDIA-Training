@@ -29,6 +29,22 @@ from megatron.bridge.training.losses import (
 class TestMaskedNextTokenLoss:
     """Test cases for the masked_next_token_loss function."""
 
+    def test_sample_weighted_loss_uses_sample_count_for_global_normalization(self):
+        losses = torch.tensor([2.0, 4.0, 10.0, 100.0], requires_grad=True)
+        weights = torch.tensor([0.5, 0.5, 1.0, 0.0])
+        with patch("megatron.bridge.training.losses.get_rerun_state_machine"):
+            loss, count, reporting = masked_next_token_loss(
+                loss_mask=weights,
+                output_tensor=losses,
+                check_for_nan_in_loss=False,
+                normalizer_count=torch.tensor([2]),
+            )
+        assert loss.item() == 13.0
+        assert count.item() == 2
+        assert reporting["lm loss"][1].item() == 2
+        (loss / count).backward()
+        assert torch.allclose(losses.grad, torch.tensor([0.25, 0.25, 0.5, 0.0]))
+
     def test_tuple_output_tensor_conversion(self):
         """Test that tuple output_tensor (lines 63-64) is correctly unpacked and converted to float."""
         # Setup: Create a tuple output_tensor with losses and loss_mask

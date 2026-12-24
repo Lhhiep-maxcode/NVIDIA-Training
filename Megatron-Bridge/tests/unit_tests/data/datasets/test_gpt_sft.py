@@ -526,6 +526,31 @@ class TestDataGPTSFTDataset:
 
 
 class TestDataGPTSFTPackedDataset:
+    def test_sample_level_loss_weights_ignore_prompt_and_empty_samples(self, tmp_path):
+        dataset, _ = get_gpt_sft(tmp_path, dataset_type="packed")
+        dataset.max_seq_length = 8
+        dataset.pad_seq_length_to_mult = 1
+        dataset.packed_loss_normalization = "sample"
+        batch = [
+            {
+                "input_ids": np.array([10, 11, 12, 13, 20, 21, 22, 23]),
+                "seq_boundaries": [0, 4, 8],
+                "loss_mask": np.array([0, 1, 1, 0, 1, 0, 0, 0]),
+            },
+            {
+                "input_ids": np.array([30, 31, 32, 33]),
+                "seq_boundaries": [0, 4],
+                "loss_mask": np.zeros(4, dtype=np.int64),
+            },
+        ]
+
+        processed = dataset.collate_fn(batch)
+
+        assert processed["sample_count"].tolist() == [2, 0]
+        assert processed["sample_loss_mask"].tolist()[0] == [0, 0.5, 0.5, 1, 0, 0]
+        assert processed["sample_loss_mask"].tolist()[1] == [0, 0, 0, 0, 0, 0]
+        assert processed["loss_mask"].tolist()[0] == [0, 1, 1, 1, 0, 0]
+
     def test_gpt_sft_packed_dataset(self, tmp_path):
         dataset, dataset_length = get_gpt_sft(tmp_path, dataset_type="packed")
 
@@ -595,6 +620,7 @@ class TestDataGPTSFTPackedDataset:
         dataset, _ = get_gpt_sft(tmp_path, dataset_type="packed")
         dataset.max_seq_length = 8
         dataset._pad_seq_to_mult = 4
+        dataset.packed_loss_normalization = "sample"
         batch = [
             {
                 "input_ids": np.array([10, 11, 12, 2, 2, 20, 21, 2, 2, 2]),
@@ -611,6 +637,11 @@ class TestDataGPTSFTPackedDataset:
         assert processed["pad_between_seqs"] is True
         assert processed["padding_mask"].dtype == torch.bool
         assert processed["padding_mask"].tolist() == [[False, False, False, True, False, False, True, True]]
+        assert processed["sample_count"].tolist() == [2]
+        assert torch.allclose(
+            processed["sample_loss_mask"],
+            torch.tensor([[1 / 3, 1 / 3, 1 / 3, 0, 1 / 2, 1 / 2, 0, 0]]),
+        )
 
     def test_collate_fn_preserves_supervised_terminal_eos(self, tmp_path):
         """A supervised chat EOS remains part of the logical sequence."""

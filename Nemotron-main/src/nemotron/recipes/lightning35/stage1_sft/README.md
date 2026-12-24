@@ -172,6 +172,21 @@ uv run nemotron lightning35 sft [options] [overrides...]
 | `config/data_blend_raw.json` | Full dataset blend |
 | `config/data_blend_tiny.json` | Small blend for testing |
 
+### Packed loss normalization
+
+For externally prepared packed Parquet data, set `dataset.packed_loss_normalization` to
+`sample` to average the supervised token losses within each original sequence, then
+average those sequence means across the global batch. The default is `token`, which
+averages all supervised tokens together. Sequences with no supervised tokens do not
+contribute to the sample count. Existing Parquet files can be reused because their
+`seq_start_id` boundaries are preserved by the packed-data loader.
+
+Sample mode requires `train.micro_batch_size=1`, `model.calculate_per_token_loss=true`,
+`ddp.average_in_collective=false`, MTP disabled, and MoE auxiliary and Z loss
+coefficients set to zero. These auxiliary objectives otherwise retain token-based
+scaling while the language-model gradient is divided by the number of samples.
+Use a new run directory when switching an existing training run to sample mode.
+
 ### Override Examples
 
 ```bash

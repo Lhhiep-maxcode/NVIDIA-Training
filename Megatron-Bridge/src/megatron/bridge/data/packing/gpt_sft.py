@@ -17,6 +17,7 @@
 import json
 import logging
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
@@ -28,6 +29,32 @@ from megatron.bridge.utils.safe_pickle import safe_load_npy
 
 
 logger = logging.getLogger(__name__)
+
+
+def _sample_mean_loss_masks(batch: list[dict], loss_masks: list[np.ndarray]) -> tuple[list[np.ndarray], list[int]]:
+    """Give each packed source sequence with supervised tokens unit total weight."""
+    weighted_masks = []
+    sample_counts = []
+    for item, mask in zip(batch, loss_masks):
+        weighted = np.zeros(len(mask), dtype=np.float32)
+        offset = 0
+        sample_count = 0
+        boundaries = item["seq_boundaries"]
+        for start, end in zip(boundaries[:-1], boundaries[1:]):
+            length = end - start - 1  # Collation drops the last input token of each sequence.
+            if length < 0:
+                raise ValueError("Packed source sequences must contain at least one token.")
+            segment = mask[offset : offset + length]
+            supervised_tokens = int(segment.sum())
+            if supervised_tokens > 0:
+                weighted[offset : offset + length] = segment / supervised_tokens
+                sample_count += 1
+            offset += length
+        if offset != len(mask):
+            raise ValueError("Packed sequence boundaries do not match the shifted loss mask length.")
+        weighted_masks.append(weighted)
+        sample_counts.append(sample_count)
+    return weighted_masks, sample_counts
 
 
 def _safe_load_packed_npy(file_path: str | Path) -> np.ndarray:
@@ -53,6 +80,7 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         pad_cu_seqlens: bool = False,
         pad_seq_to_mult: int = 1,
         pack_metadata_file_path: str | None = None,
+        packed_loss_normalization: Literal["token", "sample"] = "token",
         **kwargs,
     ):
         """
@@ -64,12 +92,16 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         pad_seq_to_mult: The multiple used for padding sequences during packing. When > 1, both logical and
                 physically padded cumulative sequence offsets are returned for THD CP.
         pack_metadata_file_path: Path to the metadata JSON file used to stabilize cu_seqlens shapes.
+        packed_loss_normalization: Whether each supervised token or each original packed sample has equal weight.
         """
         np.random.seed(kwargs.get("seed", 1234))
         super().__init__(file_path, tokenizer, **kwargs)
         assert self.virtual_tokens == 0, "P-Tuning with packed sequence is not supported."
         self.return_cu_seqlen = return_cu_seqlen
         self._pad_seq_to_mult = pad_seq_to_mult
+        if packed_loss_normalization not in ("token", "sample"):
+            raise ValueError("packed_loss_normalization must be 'token' or 'sample'.")
+        self.packed_loss_normalization = packed_loss_normalization
 
         self.pad_cu_seqlens = pad_cu_seqlens
         if self.pad_cu_seqlens:
@@ -185,6 +217,10 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         ]
 
         loss_mask = [self._build_loss_mask(item) for item in batch]
+        sample_loss_masks = None
+        sample_counts = None
+        if getattr(self, "packed_loss_normalization", "token") == "sample":
+            sample_loss_masks, sample_counts = _sample_mean_loss_masks(batch, loss_mask)
 
         token_count = [item.shape[0] for item in input_ids]
 
@@ -287,6 +323,8 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         input_ids = self._collate_item(input_ids, max_length=max_length, pad_id=self.tokenizer.eos_id)
         labels = self._collate_item(labels, max_length=max_length, pad_id=self.tokenizer.eos_id)
         loss_mask = self._collate_item(loss_mask, max_length=max_length, pad_id=0)
+        if sample_loss_masks is not None:
+            sample_loss_masks = self._collate_item(sample_loss_masks, max_length=max_length, pad_id=0)
         position_ids = self._collate_item(position_ids, max_length=max_length, pad_id=0)
 
         tokens = torch.LongTensor(input_ids)
@@ -301,6 +339,9 @@ class GPTSFTPackedDataset(GPTSFTDataset):
             "pad_between_seqs": cu_seqlens_padded is not None
             and any(logical != padded for logical, padded in zip(cu_seqlens, cu_seqlens_padded)),
         }
+        if sample_loss_masks is not None:
+            processed_batch["sample_loss_mask"] = torch.FloatTensor(sample_loss_masks)
+            processed_batch["sample_count"] = torch.IntTensor(sample_counts)
         # Keep the key present for every offline-packed batch so mask handling
         # never depends on local padding contents. For fixed-width packing, this
         # also keeps the input structure stable for full-iteration CUDA graphs.

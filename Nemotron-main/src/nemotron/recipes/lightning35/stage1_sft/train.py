@@ -135,6 +135,10 @@ def _build_dataset_config(
     Returns:
         A FinetuningDatasetConfig instance
     """
+    packed_loss_normalization = dataset_config.get("packed_loss_normalization", "token")
+    if packed_loss_normalization not in ("token", "sample"):
+        raise ValueError("dataset.packed_loss_normalization must be 'token' or 'sample'.")
+
     # Build PackedSequenceSpecs if provided
     packed_specs = None
     has_validation_data = True  # Track if we have validation data
@@ -193,6 +197,8 @@ def _build_dataset_config(
     )
 
     if _LEGACY_DATASET_API:
+        if packed_loss_normalization == "sample":
+            raise ValueError("Sample-level packed loss requires the builder-based Megatron-Bridge dataset API.")
         return FinetuningDatasetConfig(packed_sequence_specs=packed_specs, **common_fields)
 
     # New builder API: packing moves to enable_offline_packing/offline_packing_specs,
@@ -200,9 +206,15 @@ def _build_dataset_config(
     # train split dir when data was packed externally.
     if common_fields["dataset_root"] is None and packed_specs is not None:
         common_fields["dataset_root"] = str(packed_specs.packed_train_data_path)
+    dataset_kwargs = dict(dataset_config.get("dataset_kwargs") or {})
+    if packed_loss_normalization == "sample":
+        if packed_specs is None:
+            raise ValueError("Sample-level packed loss requires dataset.packed_sequence_specs.")
+        dataset_kwargs["packed_loss_normalization"] = "sample"
     return FinetuningDatasetConfig(
         enable_offline_packing=packed_specs is not None,
         offline_packing_specs=packed_specs,
+        dataset_kwargs=dataset_kwargs or None,
         **common_fields,
     )
 
@@ -304,6 +316,23 @@ def main() -> None:
             dist_config=getattr(cfg, "dist", None),
         )
         logger.info(f"Built dataset config: {type(cfg.dataset).__name__}")
+
+    dataset_kwargs = getattr(cfg.dataset, "dataset_kwargs", None) or {}
+    if dataset_kwargs.get("packed_loss_normalization") == "sample":
+        if cfg.train.micro_batch_size != 1:
+            raise ValueError("Sample-level packed loss requires train.micro_batch_size=1.")
+        if not cfg.model.calculate_per_token_loss or cfg.ddp.average_in_collective:
+            raise ValueError(
+                "Sample-level packed loss requires per-token gradient normalization and no DDP averaging."
+            )
+        if getattr(cfg.model, "mtp_num_layers", 0):
+            raise ValueError("Sample-level packed loss currently requires MTP to be disabled.")
+        if getattr(cfg.model, "moe_aux_loss_coeff", 0):
+            raise ValueError(
+                "Sample-level packed loss requires model.moe_aux_loss_coeff=0 to avoid mis-scaled MoE loss."
+            )
+        if getattr(cfg.model, "moe_z_loss_coeff", None):
+            raise ValueError("Sample-level packed loss requires model.moe_z_loss_coeff=0 or null.")
 
     # Log key config values for debugging
     logger.debug(f"checkpoint.pretrained_checkpoint = {cfg.checkpoint.pretrained_checkpoint}")

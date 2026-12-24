@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 
 _CURRENT_PACKED_SEQ_DEVICE_KEYS = ("cu_seqlens_q", "cu_seqlens_kv", "cu_seqlens_q_padded", "cu_seqlens_kv_padded")
+_PACKED_SAMPLE_LOSS_KEYS = ("sample_loss_mask", "sample_count")
 _CURRENT_PACKED_SEQ_HOST_KEYS = ("max_seqlen_q", "max_seqlen_kv", "pad_between_seqs")
 _CURRENT_PACKED_SEQ_PARAM_KEYS = (*_CURRENT_PACKED_SEQ_DEVICE_KEYS, *_CURRENT_PACKED_SEQ_HOST_KEYS, "total_tokens")
 _LEGACY_PACKED_SEQ_DEVICE_KEYS = ("cu_seqlens", "cu_seqlens_unpadded")
@@ -96,6 +97,7 @@ def _packed_metadata_for_forward(batch: dict[str, torch.Tensor]) -> dict[str, _P
         }
         if batch.get("padding_mask") is not None:
             metadata["padding_mask"] = batch["padding_mask"]
+        metadata.update({key: batch[key] for key in _PACKED_SAMPLE_LOSS_KEYS if batch.get(key) is not None})
         return metadata
     if batch.get("cu_seqlens") is not None:
         return {key: batch[key] for key in _LEGACY_PACKED_SEQ_PARAM_KEYS if batch.get(key) is not None}
@@ -310,6 +312,7 @@ def _partition_packed_batch_for_cp(
         "max_seqlen_kv",
         "pad_between_seqs",
         "token_count",
+        "sample_count",
         # THD/packed attention is driven by cu_seqlens (PackedSeqParams), so the dense
         # attention_mask is unused here. It is also not sequence-partitionable: it is
         # either None or a degenerate placeholder without a slice-able seq dim at index 1.
@@ -371,6 +374,8 @@ def get_batch_from_iterator(
         required_host_keys.update(key for key in _LEGACY_PACKED_SEQ_HOST_KEYS if key in batch)
     if batch.get("padding_mask") is not None:
         required_device_keys.add("padding_mask")
+    if is_last_pp_stage:
+        required_device_keys.update(key for key in _PACKED_SAMPLE_LOSS_KEYS if key in batch)
 
     if not include_full_batch_fields:
         if is_first_pp_stage or include_mtp_inputs:
@@ -489,6 +494,10 @@ def get_batch(
         if full_position_ids is not None:
             batch["position_ids"] = full_position_ids
 
+    if batch.get("sample_count") is not None and get_pg_rank(pg_collection.cp) != 0:
+        # The full row is replicated across CP; count it once in the global divisor.
+        batch["sample_count"] = torch.zeros_like(batch["sample_count"])
+
     return (
         batch["tokens"],
         batch["labels"],
@@ -512,6 +521,8 @@ class _ResolvedPackedBatch:
     flops_cu_seqlens_argmin: torch.Tensor | None = None
     flops_cu_seqlens_unpadded: torch.Tensor | None = None
     flops_cu_seqlens_unpadded_argmin: torch.Tensor | None = None
+    sample_loss_mask: torch.Tensor | None = None
+    sample_count: torch.Tensor | None = None
 
 
 def _resolve_packed_batch(
@@ -550,7 +561,13 @@ def _resolve_packed_batch(
         )
 
     resolved = _ResolvedPackedBatch(padding_mask=packed_seq_metadata.get("padding_mask"))
-    metadata = {key: value for key, value in packed_seq_metadata.items() if key != "padding_mask"}
+    resolved.sample_loss_mask = packed_seq_metadata.get("sample_loss_mask")
+    resolved.sample_count = packed_seq_metadata.get("sample_count")
+    metadata = {
+        key: value
+        for key, value in packed_seq_metadata.items()
+        if key not in ("padding_mask", *_PACKED_SAMPLE_LOSS_KEYS)
+    }
     if not _has_packed_sequence_metadata(metadata):
         # Unpacked batch that only carries a token padding mask.
         return resolved
@@ -586,7 +603,8 @@ def _forward_step_common(
     return_schedule_plan: bool = False,
     *,
     _get_batch_fn=None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_packed_loss_metadata: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Forward training step.
 
     Args:
@@ -594,6 +612,7 @@ def _forward_step_common(
         data_iterator: Input data iterator
         model: The GPT Model
         return_schedule_plan (bool): Whether to return the schedule plan instead of the output tensor
+        return_packed_loss_metadata: Return the sample weights and count alongside the usual output.
 
     Returns:
         tuple containing the output tensor and loss mask
@@ -692,10 +711,14 @@ def _forward_step_common(
                 packed_seq_params=forward_args.get("packed_seq_params"),
                 padding_mask=forward_args.get("padding_mask"),
             )
+            if return_packed_loss_metadata:
+                return schedule_plan, loss_mask, packed.sample_loss_mask, packed.sample_count
             return schedule_plan, loss_mask
         else:
             output_tensor = model(**forward_args)
 
+    if return_packed_loss_metadata:
+        return output_tensor, loss_mask, packed.sample_loss_mask, packed.sample_count
     return output_tensor, loss_mask
 
 
@@ -713,24 +736,45 @@ def forward_step(
     Returns:
         tuple containing the output tensor and the loss function
     """
-    output, loss_mask = _forward_step_common(state, data_iterator, model, return_schedule_plan)
+    dataset_kwargs = getattr(state.cfg.dataset, "dataset_kwargs", None) or {}
+    sample_normalization = dataset_kwargs.get("packed_loss_normalization", "token") == "sample"
+    if sample_normalization:
+        output, loss_mask, sample_loss_mask, sample_count = _forward_step_common(
+            state, data_iterator, model, return_schedule_plan, return_packed_loss_metadata=True
+        )
+        if loss_mask is not None:
+            if sample_loss_mask is None or sample_count is None:
+                raise ValueError(
+                    "Sample-level packed loss requires sample_loss_mask and sample_count from the dataset."
+                )
+            loss_mask = sample_loss_mask
+    else:
+        output, loss_mask = _forward_step_common(state, data_iterator, model, return_schedule_plan)
+        sample_count = None
 
     loss_function = _create_loss_function(
         loss_mask,
         check_for_nan_in_loss=state.cfg.rerun_state_machine.check_for_nan_in_loss,
         check_for_spiky_loss=state.cfg.rerun_state_machine.check_for_spiky_loss,
+        normalizer_count=sample_count,
     )
 
     return output, loss_function
 
 
-def _create_loss_function(loss_mask: torch.Tensor, check_for_nan_in_loss: bool, check_for_spiky_loss: bool) -> partial:
+def _create_loss_function(
+    loss_mask: torch.Tensor,
+    check_for_nan_in_loss: bool,
+    check_for_spiky_loss: bool,
+    normalizer_count: torch.Tensor | None = None,
+) -> partial:
     """Create a partial loss function with the specified configuration.
 
     Args:
         loss_mask: Used to mask out some portions of the loss
         check_for_nan_in_loss: Whether to check for NaN values in the loss
         check_for_spiky_loss: Whether to check for spiky loss values
+        normalizer_count: Number of supervised samples when using sample-level packed loss.
 
     Returns:
         A partial function that can be called with output_tensor to compute the loss
@@ -740,6 +784,7 @@ def _create_loss_function(loss_mask: torch.Tensor, check_for_nan_in_loss: bool, 
         loss_mask,
         check_for_nan_in_loss=check_for_nan_in_loss,
         check_for_spiky_loss=check_for_spiky_loss,
+        **({"normalizer_count": normalizer_count} if normalizer_count is not None else {}),
     )
 
 

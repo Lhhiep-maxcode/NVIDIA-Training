@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import modelopt.torch.distill as mtd
@@ -32,6 +33,7 @@ from megatron.bridge.training.gpt_step import (
     _patch_mcore_schedule_plan_padding_mask,
     _prepare_packed_padding_mask,
     _validate_packed_moe_cuda_graph,
+    forward_step,
     get_batch,
     get_packed_seq_params,
 )
@@ -54,6 +56,55 @@ class _Iterator:
             raise StopIteration
         self._done = True
         return self.batch
+
+
+@pytest.mark.unit
+def test_forward_step_uses_sample_weights_and_count(monkeypatch):
+    original_mask = torch.tensor([[1.0, 1.0, 1.0]])
+    sample_mask = torch.tensor([[0.5, 0.5, 1.0]])
+    sample_count = torch.tensor([2])
+    output = torch.tensor([[2.0, 4.0, 10.0]], requires_grad=True)
+    state = SimpleNamespace(
+        cfg=SimpleNamespace(
+            dataset=SimpleNamespace(dataset_kwargs={"packed_loss_normalization": "sample"}),
+            rerun_state_machine=SimpleNamespace(check_for_nan_in_loss=False, check_for_spiky_loss=False),
+        )
+    )
+    forward = Mock(return_value=(output, original_mask, sample_mask, sample_count))
+    monkeypatch.setattr("megatron.bridge.training.gpt_step._forward_step_common", forward)
+
+    returned_output, loss_fn = forward_step(state, iter(()), Mock())
+
+    assert returned_output is output
+    assert loss_fn.args[0] is sample_mask
+    assert loss_fn.keywords["normalizer_count"] is sample_count
+    forward.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cp_rank", [0, 1])
+def test_packed_sample_count_is_counted_once_across_cp(monkeypatch, cp_rank):
+    _set_last_pp_stage(monkeypatch)
+    batch = {
+        "tokens": torch.arange(8).unsqueeze(0),
+        "labels": torch.arange(8).unsqueeze(0),
+        "loss_mask": torch.ones(1, 8),
+        "position_ids": torch.arange(8).unsqueeze(0),
+        "cu_seqlens_q": torch.tensor([[0, 4, 8]], dtype=torch.int32),
+        "sample_loss_mask": torch.full((1, 8), 0.25),
+        "sample_count": torch.tensor([2], dtype=torch.int32),
+    }
+    monkeypatch.setattr("megatron.bridge.training.gpt_step.get_batch_from_iterator", lambda *args, **kwargs: batch)
+    monkeypatch.setattr("megatron.bridge.training.gpt_step._partition_packed_batch_for_cp", lambda b, cp: b)
+    monkeypatch.setattr("megatron.bridge.training.gpt_step.get_pg_rank", lambda cp: cp_rank)
+
+    *_, metadata = get_batch(
+        iter(()),
+        _make_cfg(enable_offline_packing=True, offline_packing_specs=object()),
+        pg_collection=_MockPGCollection(cp_size=2),
+    )
+
+    assert metadata["sample_count"].item() == (2 if cp_rank == 0 else 0)
 
 
 class _MockProcessGroup:
@@ -277,6 +328,8 @@ class TestGetBatch:
             "tokens": torch.arange(8).unsqueeze(0),
             "labels": torch.arange(100, 108).unsqueeze(0),
             "loss_mask": torch.ones(1, 8),
+            "sample_loss_mask": torch.tensor([[0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]),
+            "sample_count": torch.tensor([2], dtype=torch.int32),
             "position_ids": torch.arange(8).unsqueeze(0),
             "padding_mask": torch.tensor([[False, False, False, True, False, False, False, False]]),
             "cu_seqlens_q": torch.tensor([0, 3, 8], dtype=torch.int32),
@@ -296,6 +349,8 @@ class TestGetBatch:
         assert torch.equal(out["labels"], torch.tensor([[100, 101, 102, 103]]))
         assert torch.equal(out["position_ids"], torch.tensor([[0, 1, 2, 3]]))
         assert torch.equal(out["loss_mask"], torch.ones(1, 4))
+        assert torch.equal(out["sample_loss_mask"], torch.tensor([[0.5, 0.5, 0.0, 0.0]]))
+        assert out["sample_count"].item() == 2
         assert torch.equal(out["padding_mask"], torch.tensor([[False, False, False, True]]))
         assert out["pad_between_seqs"] is True
 
