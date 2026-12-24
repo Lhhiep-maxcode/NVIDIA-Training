@@ -63,7 +63,7 @@ def make_value_model(hidden_size: int, sequence_parallel: bool) -> ModelHook:
 
 
 def freeze_moe_router(model: ModelList | MegatronModule) -> ModelList:
-    """Freeze MoE router and shared-expert gate parameters in model chunks.
+    """Freeze MoE router parameters, expert-bias updates, and shared-expert gates.
 
     Args:
         model: Single Megatron module or list of virtual-pipeline model chunks.
@@ -85,6 +85,8 @@ def freeze_moe_router(model: ModelList | MegatronModule) -> ModelList:
             if router is not None:
                 _freeze_parameter_if_present(router, "weight")
                 _freeze_parameter_if_present(router, "bias")
+                if getattr(router, "expert_bias", None) is not None:
+                    router.frozen_expert_bias = True
 
             shared_experts = getattr(mlp, "shared_experts", None)
             if shared_experts is not None:

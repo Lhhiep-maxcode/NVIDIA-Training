@@ -43,7 +43,13 @@ def test_linear_for_last_layer_gathers_sequence_parallel_output():
 
 
 def test_freeze_moe_router_freezes_router_and_shared_expert_gate():
-    router = SimpleNamespace(weight=torch.nn.Parameter(torch.ones(1)), bias=torch.nn.Parameter(torch.ones(1)))
+    expert_bias = torch.tensor([0.25, -0.25])
+    router = SimpleNamespace(
+        weight=torch.nn.Parameter(torch.ones(1)),
+        bias=torch.nn.Parameter(torch.ones(1)),
+        expert_bias=expert_bias,
+        frozen_expert_bias=False,
+    )
     shared = SimpleNamespace(
         gate_weight=torch.nn.Parameter(torch.ones(1)),
         gate_bias=torch.nn.Parameter(torch.ones(1)),
@@ -57,6 +63,9 @@ def test_freeze_moe_router_freezes_router_and_shared_expert_gate():
     assert result == [model]
     assert not router.weight.requires_grad
     assert not router.bias.requires_grad
+    assert router.frozen_expert_bias is True
+    assert router.expert_bias is expert_bias
+    assert torch.equal(router.expert_bias, torch.tensor([0.25, -0.25]))
     assert not shared.gate_weight.requires_grad
     assert not shared.gate_bias.requires_grad
 
