@@ -622,7 +622,10 @@ def _forward_step_common(
 
     config = get_model_config(model)
     pg_collection = get_pg_collection(model)
-    use_mtp = (getattr(config, "mtp_num_layers", None) or 0) > 0
+    freeze_mtp = getattr(getattr(state.cfg, "train", None), "freeze_mtp", False)
+    if freeze_mtp and return_schedule_plan:
+        raise ValueError("train.freeze_mtp does not support expert-parallel overlap schedule plans.")
+    use_mtp = (getattr(config, "mtp_num_layers", None) or 0) > 0 and not freeze_mtp
     vp_stage = get_model_chunk_vp_stage(model)
 
     timers("batch-generator", log_level=2).start()
@@ -676,6 +679,8 @@ def _forward_step_common(
         "labels": labels,
         "loss_mask": loss_mask,
     }
+    if freeze_mtp:
+        forward_args["compute_mtp_loss"] = False
 
     # Packed sequences and padding masks: one representation for every packing mode.
     padding_mask = packed.padding_mask

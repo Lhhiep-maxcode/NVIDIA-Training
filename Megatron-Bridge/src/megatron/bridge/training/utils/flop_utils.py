@@ -717,6 +717,7 @@ def num_floating_point_operations(
     """
     peft = getattr(cfg, "peft", None)
     is_lora = isinstance(peft, LoRA)
+    freeze_mtp = getattr(getattr(cfg, "train", None), "freeze_mtp", False)
     runtime_flops_estimator = getattr(cfg.model, "_get_num_floating_point_operations_with_runtime_stats", None)
     if runtime_flops_estimator is not None and not is_lora:
         return runtime_flops_estimator(
@@ -757,6 +758,8 @@ def num_floating_point_operations(
         """Calculate the number of attention, Mamba, MLP, MoE, and GDN layers."""
         hybrid_pattern = getattr(cfg.model, "hybrid_layer_pattern", None)
         if hybrid_pattern:
+            if freeze_mtp:
+                hybrid_pattern = parse_hybrid_pattern(hybrid_pattern).main_pattern
             layer_counts = get_hybrid_layer_counts(hybrid_pattern)
             return (
                 layer_counts[Symbols.ATTENTION],
@@ -1231,7 +1234,7 @@ def num_floating_point_operations(
             num_experts_routed_to = getattr(cfg.model, "moe_router_topk", 1)
             last_layer_is_moe = moe_layer_pattern[-1]
 
-        if cfg.model.mtp_num_layers is not None:
+        if cfg.model.mtp_num_layers is not None and not freeze_mtp:
             mtp_num_layers = cfg.model.mtp_num_layers
             num_moe_layers += last_layer_is_moe * mtp_num_layers
             num_dense_layers += (1 - last_layer_is_moe) * mtp_num_layers
@@ -1739,6 +1742,8 @@ def num_floating_point_operations(
                 mtp_num_layers = parsed.mtp_num_depths if parsed.mtp_pattern else 0
             else:
                 mtp_num_layers = 0
+        if freeze_mtp:
+            mtp_num_layers = 0
         padded_vocab_size = calculate_padded_vocab_size(
             cfg.model.vocab_size,
             cfg.model.make_vocab_size_divisible_by,
@@ -1802,6 +1807,8 @@ def num_floating_point_operations(
         # the E layers and logits, but not these sparse-attention symbols.
         hybrid_pattern = getattr(cfg.model, "hybrid_layer_pattern", None)
         if hybrid_pattern:
+            if freeze_mtp:
+                hybrid_pattern = parse_hybrid_pattern(hybrid_pattern).main_pattern
             layer_counts = get_hybrid_layer_counts(hybrid_pattern)
             dsv4_ratios = [
                 ratio for symbol, ratio in (("W", 0), ("C", 4), ("H", 128)) for _ in range(layer_counts.get(symbol, 0))

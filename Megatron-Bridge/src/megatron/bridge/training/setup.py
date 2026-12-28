@@ -82,6 +82,7 @@ from megatron.bridge.training.tensor_inspect import (
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
 from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists, is_hf_checkpoint_dir
 from megatron.bridge.training.utils.log_utils import append_to_progress_log, barrier_and_log, setup_logging
+from megatron.bridge.training.utils.mtp_utils import freeze_mtp_parameters
 from megatron.bridge.training.utils.train_utils import start_memory_history_recording
 from megatron.bridge.utils.common_utils import get_rank_safe, print_rank_0
 
@@ -621,6 +622,8 @@ def _build_distributed_model(cfg: ConfigContainer, pg_collection: ProcessGroupCo
         _register_setup_pre_wrap_hook(
             model_config, _freeze_base_model_for_mtp, setup_hook_name="freeze_base_model_for_mtp"
         )
+    if cfg.train.freeze_mtp:
+        _register_setup_pre_wrap_hook(model_config, freeze_mtp_parameters, setup_hook_name="freeze_mtp")
     if isinstance(model_config, ModelConfig):
         builder_cls = model_config.get_builder_cls()
         builder = builder_cls(model_config)

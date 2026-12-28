@@ -622,7 +622,7 @@ def _track_moe_metrics_supports_num_moe_layers() -> bool:
     return "num_moe_layers" in inspect.signature(track_moe_metrics).parameters
 
 
-def _get_num_moe_layers(model_config: Any) -> int:
+def _get_num_moe_layers(model_config: Any, *, include_mtp: bool = True) -> int:
     """Count MoE aux-loss contributors for MCore metric averaging."""
     num_layers = model_config.num_layers
     mtp_num_layers = getattr(model_config, "mtp_num_layers", None) or 0
@@ -650,6 +650,9 @@ def _get_num_moe_layers(model_config: Any) -> int:
         # Non-hybrid MTP copies the final main layer's dense/MoE layout.
         mtp_moe_layers = int(last_layer_is_moe and mtp_num_layers > 0)
         mtp_depth = mtp_num_layers
+
+    if not include_mtp:
+        return main_moe_layers
 
     # A reused MTP block contributes once; distinct blocks contribute at each depth.
     if not repeated_mtp:
@@ -716,6 +719,7 @@ def training_log(
     energy_monitor = global_state.energy_monitor
     logger_config = config.logger
     train_config = config.train
+    freeze_mtp = getattr(train_config, "freeze_mtp", False)
     pg_collection = pg_collection or get_pg_collection(model)
 
     loggers_exist = (
@@ -1070,13 +1074,15 @@ def training_log(
             "track_names": track_names,
             "num_layers": config.model.num_layers,
             "moe_layer_freq": getattr(config.model, "moe_layer_freq", None),
-            "mtp_num_layers": getattr(config.model, "mtp_num_layers", None),
+            "mtp_num_layers": None if freeze_mtp else getattr(config.model, "mtp_num_layers", None),
             "pg_collection": pg_collection,
         }
         if _track_moe_metrics_supports_num_moe_layers():
-            track_moe_metrics_kwargs["num_moe_layers"] = _get_num_moe_layers(config.model)
+            track_moe_metrics_kwargs["num_moe_layers"] = _get_num_moe_layers(
+                config.model, include_mtp=not freeze_mtp
+            )
         track_moe_metrics(**track_moe_metrics_kwargs)
-    if getattr(config.model, "mtp_num_layers", None) is not None:
+    if getattr(config.model, "mtp_num_layers", None) is not None and not freeze_mtp:
         mtp_loss_scale = 1 / get_num_microbatches()
         mtp_metric_writer = _build_moe_metric_writer(writer, comet_logger, mlflow_logger)
         MTPLossLoggingHelper.track_mtp_metrics(

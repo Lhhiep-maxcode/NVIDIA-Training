@@ -74,6 +74,7 @@ from megatron.bridge.training.flex_dispatcher_backend import validate_flex_dispa
 from megatron.bridge.training.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 from megatron.bridge.training.tokenizers.config import TokenizerConfig
 from megatron.bridge.training.utils.config_utils import _ConfigContainerBase as Container
+from megatron.bridge.training.utils.mtp_utils import validate_frozen_mtp_config
 from megatron.bridge.utils.common_utils import (
     get_world_size_safe,
     print_rank_0,
@@ -464,6 +465,13 @@ class TrainingConfig(MTrainTrainingConfig):
 
     The decision is synchronized across the entire distributed job. Model parameters,
     optimizer state, and the learning-rate scheduler are left unchanged.
+    """
+
+    freeze_mtp: bool = False
+    """Keep loaded MTP weights in checkpoints while freezing and bypassing the MTP branch.
+
+    Requires a model with compute_mtp_loss support and mtp_num_layers > 0.
+    Shared embeddings/output weights continue training with the main model.
     """
 
     # ---------------- Validation config. ----------------
@@ -1284,6 +1292,7 @@ class ConfigContainer(Container):
         Calculates dependent values like data_parallel_size and scheduler steps.
         Ensures compatibility between different configuration settings.
         """
+        validate_frozen_mtp_config(self)
         if self.train.skip_nonfinite_loss_and_grad:
             # These checks raise during forward/backward, before the non-fatal step guard
             # gets a chance to discard the offending batch.

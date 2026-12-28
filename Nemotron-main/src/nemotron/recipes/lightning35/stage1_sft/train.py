@@ -55,13 +55,13 @@ Direct usage:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
-import os
-from megatron.bridge.training.utils.train_utils import freeze_moe_router
 
 import torch
+from megatron.bridge.training.utils.train_utils import freeze_moe_router
 
 try:  # Megatron-Bridge >= the 2026-07 dataset refactor (builder architecture)
     from megatron.bridge.data.packing import PackedSequenceSpecs
@@ -71,9 +71,12 @@ except ImportError:  # pre-refactor Megatron-Bridge
     from megatron.bridge.data.datasets.packed_sequence import PackedSequenceSpecs
 
     _LEGACY_DATASET_API = True
+from megatron.bridge import AutoBridge
 from megatron.bridge.training.config import ConfigContainer, FinetuningDatasetConfig
 from megatron.bridge.training.finetune import finetune
 from megatron.bridge.training.gpt_step import forward_step
+from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
+from megatron.bridge.training.utils.mtp_utils import validate_frozen_mtp_config
 from megatron.bridge.training.utils.omegaconf_utils import (
     apply_overrides,
     create_omegaconf_dict_config,
@@ -96,11 +99,6 @@ from nemotron.kit.wandb_kit import (
     patch_wandb_local_file_handler_skip_digest_verification,
     patch_wandb_runid_for_seeded_random,
 )
-
-import os
-
-from megatron.bridge import AutoBridge
-from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -170,7 +168,9 @@ def _build_dataset_config(
                     logger.info(f"No validation data found in {valid_dir}, skipping validation split")
                     has_validation_data = False
             logger.info(
-                f"Resolved lightning35_packed_sft_dir: train={specs_dict.get('packed_train_data_path')}, valid={specs_dict.get('packed_val_data_path')}"
+                "Resolved lightning35_packed_sft_dir: train=%s, valid=%s",
+                specs_dict.get("packed_train_data_path"),
+                specs_dict.get("packed_val_data_path"),
             )
 
         # PackedSequenceSpecs.__post_init__ converts string paths to Path/MultiStoragePath
@@ -317,6 +317,7 @@ def main() -> None:
         )
         logger.info(f"Built dataset config: {type(cfg.dataset).__name__}")
 
+    validate_frozen_mtp_config(cfg)
     dataset_kwargs = getattr(cfg.dataset, "dataset_kwargs", None) or {}
     if dataset_kwargs.get("packed_loss_normalization") == "sample":
         if cfg.train.micro_batch_size != 1:
@@ -325,8 +326,8 @@ def main() -> None:
             raise ValueError(
                 "Sample-level packed loss requires per-token gradient normalization and no DDP averaging."
             )
-        if getattr(cfg.model, "mtp_num_layers", 0):
-            raise ValueError("Sample-level packed loss currently requires MTP to be disabled.")
+        if getattr(cfg.model, "mtp_num_layers", 0) and not cfg.train.freeze_mtp:
+            raise ValueError("Sample-level packed loss requires MTP to be disabled or train.freeze_mtp=True.")
         if getattr(cfg.model, "moe_aux_loss_coeff", 0):
             raise ValueError(
                 "Sample-level packed loss requires model.moe_aux_loss_coeff=0 to avoid mis-scaled MoE loss."
@@ -339,13 +340,18 @@ def main() -> None:
     logger.debug(f"dataset type = {type(cfg.dataset).__name__}")
     if hasattr(cfg.dataset, "packed_sequence_specs") and cfg.dataset.packed_sequence_specs:
         logger.debug(
-            f"packed_sequence_specs.packed_train_data_path = {cfg.dataset.packed_sequence_specs.packed_train_data_path}"
+            "packed_sequence_specs.packed_train_data_path = %s",
+            cfg.dataset.packed_sequence_specs.packed_train_data_path,
         )
 
     if os.environ.get("SFT_FREEZE_MOE_ROUTER", "0") == "1":
         cfg.model.register_pre_wrap_hook(freeze_moe_router, prepend=True)
-        logger.warning(
-            "SFT_FREEZE_MOE_ROUTER=1: freezing MoE router in this training phase"
+        logger.warning("SFT_FREEZE_MOE_ROUTER=1: freezing MoE router in this training phase")
+
+    if cfg.train.freeze_mtp:
+        logger.info(
+            "train.freeze_mtp=True: retaining MTP architecture and loaded weights for checkpoints; "
+            "dedicated MTP parameters are frozen and MTP computation is skipped"
         )
 
     # On the first SFT launch, initialize the complete model—including MTP—from
@@ -353,22 +359,22 @@ def main() -> None:
     # pretrained_checkpoint load overlays the newer backbone while finetune mode
     # leaves the MTP loss module untouched.
     mtp_source_hf = os.environ.get("SFT_MTP_SOURCE_HF")
-    
+
     if mtp_source_hf and not checkpoint_exists(cfg.checkpoint.load):
         logger.warning(
             "Initializing MTP from HF source before loading backbone checkpoint: %s",
             mtp_source_hf,
         )
-    
+
         mtp_source_provider = AutoBridge.from_hf_pretrained(
             mtp_source_hf,
             local_files_only=True,
         ).to_megatron_provider(load_weights=True)
-    
+
         hf_weight_load_hook = mtp_source_provider.pre_wrap_hook
         if hf_weight_load_hook is None:
             raise RuntimeError("MTP HF source did not create a weight-loading hook")
-    
+
         # The HF hook initializes every target parameter, including MTP.
         cfg.model.perform_initialization = False
         cfg.model.register_pre_wrap_hook(

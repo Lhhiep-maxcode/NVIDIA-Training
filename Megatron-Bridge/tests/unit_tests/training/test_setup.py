@@ -515,6 +515,7 @@ class TestBuildDistributedModel:
         cfg.model = model_cfg
         cfg.ddp = MagicMock()
         cfg.optimizer.overlap_param_gather_with_optimizer_step = False
+        cfg.train.freeze_mtp = False
         cfg.dist.use_megatron_fsdp = False
         cfg.dist.use_torch_fsdp2 = False
         cfg.rng.data_parallel_random_init = False
