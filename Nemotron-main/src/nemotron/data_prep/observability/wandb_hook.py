@@ -45,11 +45,12 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from nemotron.data_prep.config import DatasetConfig, ObservabilityConfig
+from nemotron.data_prep.observability.progress import PackingProgress
 from nemotron.data_prep.observability.stage_keys import canonical_stage_id, get_stage_display_name
 from nemotron.data_prep.utils.discovery import get_dataset_metadata
 from nemotron.data_prep.utils.size import format_byte_size, format_count
@@ -82,7 +83,7 @@ STAGE_METRICS = [
 _patch_lock = threading.RLock()
 _patch_depth = 0
 _original_make_stats: Callable | None = None
-_active_hooks: list["WandbStatsHook"] = []
+_active_hooks: list[WandbStatsHook] = []
 
 
 def _get_dataset_size_str(item: Any) -> str:
@@ -164,6 +165,7 @@ def compute_dataset_input_bytes(dataset_items: list[Any]) -> dict[str, int]:
                 files = discover_input_files(cfg, fs=None)  # type: ignore[arg-type]  # HF path doesn't use fs
             else:
                 from nemotron.data_prep.utils.filesystem import get_filesystem
+
                 fs, _ = get_filesystem(path)
                 files = discover_input_files(cfg, fs)
 
@@ -401,6 +403,7 @@ class WandbStatsHook:
         dataset_max_rows: dict[str, int] | None = None,
         wandb_namespace: str | None = None,
         monitor_cls: type | None = None,
+        packing_progress: PackingProgress | None = None,
     ) -> None:
         self._observability = observability
         self._pipeline_kind = pipeline_kind
@@ -411,6 +414,7 @@ class WandbStatsHook:
         # Use pipeline_kind as namespace by default (e.g., "pretrain", "sft")
         self._wandb_namespace = wandb_namespace if wandb_namespace is not None else pipeline_kind
         self._monitor_cls = monitor_cls
+        self._packing_progress = packing_progress
         # Per-dataset max_rows for effective size estimation
         self._dataset_max_rows = dataset_max_rows or {}
 
@@ -450,9 +454,10 @@ class WandbStatsHook:
 
     def _create_wrapper(self, original: Callable) -> Callable:
         """Create a wrapper function that logs stats after calling original."""
-        hook = self  # Capture self for the wrapper
 
-        def wrapper(monitor_self: Any, input_len: int, ext_output_lens: list[int], task_metadata_per_pool: list) -> Any:
+        def wrapper(
+            monitor_self: Any, input_len: int, ext_output_lens: list[int], task_metadata_per_pool: list
+        ) -> Any:
             # Call original _make_stats
             stats = original(monitor_self, input_len, ext_output_lens, task_metadata_per_pool)
 
@@ -470,6 +475,7 @@ class WandbStatsHook:
     def _on_stats(self, stats: Any) -> None:
         """Called when new PipelineStats are available."""
         self._log_count += 1
+        self._log_packing_progress()
 
         # Accumulate stage metrics for final consolidated charts
         self._accumulate_stage_metrics(stats)
@@ -542,9 +548,7 @@ class WandbStatsHook:
             self._fs, _ = get_filesystem(self._run_dir)
         return self._fs
 
-    def _estimate_effective_bytes(
-        self, dataset_name: str, total_bytes: int, max_rows: int
-    ) -> int:
+    def _estimate_effective_bytes(self, dataset_name: str, total_bytes: int, max_rows: int) -> int:
         """Estimate effective bytes when max_rows limits processing.
 
         Uses HF dataset metadata to compute bytes-per-row and estimates
@@ -565,6 +569,7 @@ class WandbStatsHook:
                     continue
 
                 from nemotron.data_prep.utils.filesystem import read_json
+
                 plan_data = read_json(fs, plan_path)
                 file_assignments = plan_data.get("file_assignments") or []
                 if not file_assignments:
@@ -663,9 +668,7 @@ class WandbStatsHook:
 
                             plan_data = read_json(fs, plan_path)
                             file_assignments = plan_data.get("file_assignments") or []
-                            plan_bytes = sum(
-                                int(fa.get("total_bytes") or 0) for fa in file_assignments
-                            )
+                            plan_bytes = sum(int(fa.get("total_bytes") or 0) for fa in file_assignments)
                             if plan_bytes > 0:
                                 self._dataset_input_bytes[dataset_name] = plan_bytes
                         except Exception:
@@ -677,9 +680,7 @@ class WandbStatsHook:
                 # When max_rows is set, estimate effective size instead of full dataset size
                 max_rows = self._dataset_max_rows.get(dataset_name)
                 if max_rows and max_rows > 0 and dataset_bytes > 0:
-                    dataset_bytes = self._estimate_effective_bytes(
-                        dataset_name, dataset_bytes, max_rows
-                    )
+                    dataset_bytes = self._estimate_effective_bytes(dataset_name, dataset_bytes, max_rows)
 
                 if dataset_bytes > 0:
                     dataset_size_str = format_byte_size(dataset_bytes)
@@ -738,16 +739,18 @@ class WandbStatsHook:
                 else:
                     status = "in_progress"
 
-                data.append([
-                    dataset_name,
-                    dataset_size_str,
-                    total_shards,
-                    downloaded_str,
-                    processed_str,
-                    format_count(total_tokens),
-                    format_count(total_sequences),
-                    status,
-                ])
+                data.append(
+                    [
+                        dataset_name,
+                        dataset_size_str,
+                        total_shards,
+                        downloaded_str,
+                        processed_str,
+                        format_count(total_tokens),
+                        format_count(total_sequences),
+                        status,
+                    ]
+                )
 
             # Log table to W&B
             table = wandb.Table(columns=columns, data=data)
@@ -816,9 +819,18 @@ class WandbStatsHook:
         except Exception as e:
             logger.debug(f"Stage table update error: {e}")
 
-    def __enter__(self) -> "WandbStatsHook":
+    def _log_packing_progress(self, *, force: bool = False, status: str = "packing") -> None:
+        if self._packing_progress is not None:
+            try:
+                self._packing_progress.update(self._get_filesystem(), force=force, status=status)
+            except Exception as e:
+                logger.debug("Packing progress unavailable: %s", e)
+
+    def __enter__(self) -> WandbStatsHook:
         """Install the monkey-patch."""
         global _patch_depth, _original_make_stats, _active_hooks
+
+        self._log_packing_progress(force=True)
 
         with _patch_lock:
             _active_hooks.append(self)
@@ -837,6 +849,8 @@ class WandbStatsHook:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Remove the monkey-patch and log final consolidated charts."""
         global _patch_depth, _original_make_stats, _active_hooks
+
+        self._log_packing_progress(force=True, status="interrupted" if exc_type else "finished")
 
         # Log final consolidated line_series charts before cleanup
         self._log_final_consolidated_charts()
@@ -937,6 +951,7 @@ def make_wandb_stats_hook(
     dataset_num_shards: dict[str, int] | None = None,
     dataset_input_bytes: dict[str, int] | None = None,
     dataset_max_rows: dict[str, int] | None = None,
+    packing_progress: PackingProgress | None = None,
 ) -> WandbStatsHook | None:
     """Factory function to create a W&B stats hook if logging is enabled.
 
@@ -958,6 +973,7 @@ def make_wandb_stats_hook(
         observability.wandb_log_pipeline_stats
         or observability.wandb_log_progress_table
         or observability.pipeline_stats_jsonl_path
+        or packing_progress is not None
     )
     if not any_logging:
         return None
@@ -971,6 +987,7 @@ def make_wandb_stats_hook(
         dataset_num_shards=dataset_num_shards,
         dataset_input_bytes=dataset_input_bytes,
         dataset_max_rows=dataset_max_rows,
+        packing_progress=packing_progress,
     )
 
 
@@ -1031,21 +1048,23 @@ def log_plan_table_to_wandb(
             ]
             data = []
             for item in dataset_items:
-                data.append([
-                    item.dataset_name,
-                    item.path,
-                    _get_dataset_size_str(item),
-                    item.weight,
-                    item.split or "-",
-                    item.subset or "-",
-                    item.num_shards,
-                    item.dtype,
-                    item.min_doc_chars if item.min_doc_chars is not None else "-",
-                    item.max_doc_tokens if item.max_doc_tokens is not None else "-",
-                    item.max_rows if item.max_rows is not None else "-",
-                    str(item.sample) if item.sample is not None else "-",
-                    "pending",
-                ])
+                data.append(
+                    [
+                        item.dataset_name,
+                        item.path,
+                        _get_dataset_size_str(item),
+                        item.weight,
+                        item.split or "-",
+                        item.subset or "-",
+                        item.num_shards,
+                        item.dtype,
+                        item.min_doc_chars if item.min_doc_chars is not None else "-",
+                        item.max_doc_tokens if item.max_doc_tokens is not None else "-",
+                        item.max_rows if item.max_rows is not None else "-",
+                        str(item.sample) if item.sample is not None else "-",
+                        "pending",
+                    ]
+                )
 
         elif pipeline_kind == "sft":
             columns = [
@@ -1065,33 +1084,37 @@ def log_plan_table_to_wandb(
             ]
             data = []
             for item in dataset_items:
-                data.append([
-                    item.dataset_name,
-                    item.path,
-                    _get_dataset_size_str(item),
-                    item.weight,
-                    item.split or "-",
-                    item.subset or "-",
-                    item.num_shards,
-                    getattr(item, "pack_size", "-"),
-                    getattr(item, "algorithm", "-"),
-                    item.max_doc_tokens if item.max_doc_tokens is not None else "-",
-                    item.max_rows if item.max_rows is not None else "-",
-                    str(item.sample) if item.sample is not None else "-",
-                    "pending",
-                ])
+                data.append(
+                    [
+                        item.dataset_name,
+                        item.path,
+                        _get_dataset_size_str(item),
+                        item.weight,
+                        item.split or "-",
+                        item.subset or "-",
+                        item.num_shards,
+                        getattr(item, "pack_size", "-"),
+                        getattr(item, "algorithm", "-"),
+                        item.max_doc_tokens if item.max_doc_tokens is not None else "-",
+                        item.max_rows if item.max_rows is not None else "-",
+                        str(item.sample) if item.sample is not None else "-",
+                        "pending",
+                    ]
+                )
 
         else:
             # Generic fallback for other pipeline types
             columns = ["dataset_name", "path", "weight", "status"]
             data = []
             for item in dataset_items:
-                data.append([
-                    getattr(item, "dataset_name", "unknown"),
-                    getattr(item, "path", "unknown"),
-                    getattr(item, "weight", 0.0),
-                    "pending",
-                ])
+                data.append(
+                    [
+                        getattr(item, "dataset_name", "unknown"),
+                        getattr(item, "path", "unknown"),
+                        getattr(item, "weight", 0.0),
+                        "pending",
+                    ]
+                )
 
         table = wandb.Table(columns=columns, data=data)
         wandb.log({f"{pipeline_kind}/plan_table": table}, commit=False)
@@ -1139,6 +1162,24 @@ def pipeline_wandb_hook(
     dataset_num_shards = {item.dataset_name: item.num_shards for item in items}
     dataset_input_bytes = compute_dataset_input_bytes(items)
 
+    packing_progress = None
+    if pipeline_kind == "sft" and observability_cfg.console_progress:
+        from nemotron.data_prep.core.planning import get_sampled_shard_indices
+
+        shard_indices = {}
+        for item in items:
+            sample = getattr(item, "sample", None)
+            shard_indices[item.dataset_name] = (
+                get_sampled_shard_indices(item.num_shards, item.dataset_name, sample, item.sample_seed)
+                if sample is not None
+                else set(range(item.num_shards))
+            )
+        packing_progress = PackingProgress(
+            run_dir=pipeline_ctx.run_dir,
+            shard_indices=shard_indices,
+            interval=observability_cfg.pipeline_logging_interval_s,
+        )
+
     # Collect max_rows generically (works for all work item types)
     dataset_max_rows: dict[str, int] = {}
     for item in items:
@@ -1155,6 +1196,7 @@ def pipeline_wandb_hook(
         dataset_num_shards=dataset_num_shards,
         dataset_input_bytes=dataset_input_bytes,
         dataset_max_rows=dataset_max_rows or None,
+        packing_progress=packing_progress,
     )
 
     if hook:

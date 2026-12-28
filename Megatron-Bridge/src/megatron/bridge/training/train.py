@@ -91,6 +91,7 @@ from megatron.bridge.training.profiling import (
     initialize_pytorch_profiler,
     should_profile_rank,
 )
+from megatron.bridge.training.progress import TrainingProgress
 from megatron.bridge.training.state import GlobalState
 from megatron.bridge.training.tensor_inspect import (
     tensor_inspect_end_if_enabled,
@@ -341,6 +342,11 @@ def train(
 
     start_iteration = global_state.train_state.step
     print_rank_0(f"Starting training loop at iteration {start_iteration}")
+    progress = None
+    if config.logger.progress_bar and not config.logger.skip_train_metrics_log and torch.distributed.get_rank() == 0:
+        progress = TrainingProgress(
+            total=train_config.train_iters, start=start_iteration, interval=config.logger.log_interval
+        )
     p2p_communicator = P2PCommunicator(pp_group=pg_collection.pp, config=model_config)
     data_distribution_group = get_data_distribution_group(pg_collection, config.model)
     dp_size = data_distribution_group.size()
@@ -692,6 +698,18 @@ def train(
                 seq_length=None,
             )
 
+            if progress is not None:
+                snapshot = progress.update(
+                    step=global_state.train_state.step,
+                    skipped=bool(skipped_iter),
+                    nonfinite=getattr(global_state, "_last_step_nonfinite", False),
+                    learning_rate=learning_rate,
+                    losses=loss_dict,
+                    grad_norm=grad_norm,
+                )
+                if snapshot is not None:
+                    print_rank_0(snapshot)
+
         if (
             global_state.train_state.do_valid
             and val_config.eval_interval
@@ -898,6 +916,9 @@ def train_step(
     train_config = cfg.train
     optim_config = cfg.optimizer
 
+    # Ephemeral reporting state only; optimizer and checkpoint semantics are unchanged.
+    global_state._last_step_nonfinite = False
+
     rerun_state_machine = get_rerun_state_machine()
     while rerun_state_machine.should_run_forward_backward(data_iterator):
         # Set grad to zero.
@@ -965,7 +986,9 @@ def train_step(
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, None
 
     strict_nonfinite_guard = getattr(train_config, "skip_nonfinite_loss_and_grad", False)
-    if strict_nonfinite_guard and _losses_are_missing_or_nonfinite(losses_reduced):
+    skip_status: dict[str, bool] = {}
+    if strict_nonfinite_guard and _losses_are_missing_or_nonfinite(losses_reduced, status=skip_status):
+        global_state._last_step_nonfinite = skip_status["nonfinite"]
         _discard_step_gradients(model, optimizer)
         print_rank_0(
             "WARNING: discarding the current batch because at least one loss is missing, NaN, or infinite; "
@@ -984,9 +1007,14 @@ def train_step(
         update_successful, grad_norm, num_zeros_in_grad = _optimizer_step_with_nonfinite_guard(
             optimizer,
             model,
+            status=skip_status,
         )
+        global_state._last_step_nonfinite = skip_status["nonfinite"]
     else:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        global_state._last_step_nonfinite = (
+            not update_successful and grad_norm is not None and not math.isfinite(float(grad_norm))
+        )
 
     # get max attention logit for logging and run clip_qk()
     # Part of MuonClip Optimizer step
@@ -1069,48 +1097,58 @@ def train_step(
     )
 
 
-def _loss_value_is_nonfinite(value: Any) -> bool:
+def _loss_value_is_nonfinite(value: Any, *, missing_is_nonfinite: bool = True) -> bool:
     """Check tensors and numeric values inside a nested reported-loss value."""
     local_value = getattr(value, "_local_tensor", value)
     if local_value is None:
-        return True
+        return missing_is_nonfinite
     if isinstance(local_value, torch.Tensor):
         return not bool(torch.isfinite(local_value).all().item())
     if isinstance(value, Mapping):
-        return any(_loss_value_is_nonfinite(item) for item in value.values())
+        return any(
+            _loss_value_is_nonfinite(item, missing_is_nonfinite=missing_is_nonfinite) for item in value.values()
+        )
     if isinstance(value, (list, tuple)):
-        return any(_loss_value_is_nonfinite(item) for item in value)
+        return any(_loss_value_is_nonfinite(item, missing_is_nonfinite=missing_is_nonfinite) for item in value)
     if isinstance(value, (int, float)):
         return not math.isfinite(float(value))
     return False
 
 
-def _losses_are_missing_or_nonfinite(losses_reduced: list[dict[str, Any]] | None) -> bool:
+def _losses_are_missing_or_nonfinite(
+    losses_reduced: list[dict[str, Any]] | None, *, status: dict[str, bool] | None = None
+) -> bool:
     """Return a world-consistent decision to discard a batch with invalid loss values."""
     saw_loss = False
     invalid_loss = False
+    nonfinite_loss = False
 
     for loss_dict in losses_reduced or []:
         for loss in loss_dict.values():
             saw_loss = True
             if _loss_value_is_nonfinite(loss):
                 invalid_loss = True
+                nonfinite_loss |= _loss_value_is_nonfinite(loss, missing_is_nonfinite=False)
 
     flag_device = torch.cuda.current_device() if torch.distributed.is_initialized() else "cpu"
     flags = torch.tensor(
-        [int(saw_loss), int(invalid_loss)],
+        [int(saw_loss), int(invalid_loss), int(nonfinite_loss)],
         dtype=torch.int32,
         device=flag_device,
     )
     if torch.distributed.is_initialized():
         torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
 
+    if status is not None:
+        status["nonfinite"] = flags[2].item() != 0
     return flags[0].item() == 0 or flags[1].item() != 0
 
 
 def _optimizer_step_with_nonfinite_guard(
     optimizer: MegatronOptimizer,
     model: list[MegatronModule],
+    *,
+    status: dict[str, bool] | None = None,
 ) -> tuple[bool, float | None, int | None]:
     """Run an optimizer step only when its pre-update gradient norm is finite.
 
@@ -1131,17 +1169,22 @@ def _optimizer_step_with_nonfinite_guard(
     local_invalid = local_invalid or any(
         norm is None or not math.isfinite(float(norm)) for norm in grouped_grad_norms.values()
     )
+    local_nonfinite = bool(found_inf) or any(
+        norm is not None and not math.isfinite(float(norm)) for norm in [grad_norm, *grouped_grad_norms.values()]
+    )
 
     flag_device = torch.cuda.current_device() if torch.distributed.is_initialized() else "cpu"
     invalid_flag = torch.tensor(
-        int(local_invalid),
+        [int(local_invalid), int(local_nonfinite)],
         dtype=torch.int32,
         device=flag_device,
     )
     if torch.distributed.is_initialized():
         torch.distributed.all_reduce(invalid_flag, op=torch.distributed.ReduceOp.MAX)
 
-    if invalid_flag.item() != 0:
+    if status is not None:
+        status["nonfinite"] = invalid_flag[1].item() != 0
+    if invalid_flag[0].item() != 0:
         _discard_step_gradients(model, optimizer)
         print_rank_0(
             "WARNING: discarding the current batch because a gradient norm is missing, NaN, or infinite; "

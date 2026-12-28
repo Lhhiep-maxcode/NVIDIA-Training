@@ -202,6 +202,7 @@ def process_chat_sft_spool_core(
         "num_truncated": 0,  # truncation due to max_doc_tokens
         "num_errors": 0,
         "num_empty_after_masking": 0,  # rows with no trainable assistant turn
+        "num_zero_target_sequences": 0,  # generated sequences with no target after truncation/shift
     }
 
     writer = SequenceSpoolWriter(fs=output_fs, paths=paths)
@@ -270,39 +271,44 @@ def process_chat_sft_spool_core(
                 input_ids = input_ids[:max_doc_tokens]
                 loss_mask = loss_mask[:max_doc_tokens]
                 stats["num_truncated"] += 1
-                
+
             # HARD CODE - HUYPQ51, NEMOTRON ... thanks for this shit, HAIZZZZZ
             # Hardcoded for CP=8, TP=2, sequence_parallel=True.
             # alignment = LCM(2 * CP, CP * TP) = 16
             alignment = 16
-            
+
             if tokenizer.eos_token_id is None:
                 raise ValueError("Tokenizer must have eos_token_id for CP alignment")
-            
+
             # The existing packer counts stored tokens, while runtime removes one token
             # from every subsequence. Therefore the largest aligned runtime that still
             # fits in a stored pack of pack_size is pack_size - alignment.
             max_aligned_runtime = ((pack_size - 1) // alignment) * alignment
-            
+
             runtime_length = len(input_ids) - 1
             if runtime_length <= 0:
-                return
-            
+                stats["num_zero_target_sequences"] += 1
+                continue
+
             # Truncate sequences that cannot fit while preserving alignment.
             if runtime_length > max_aligned_runtime:
                 input_ids = input_ids[: max_aligned_runtime + 1]
                 loss_mask = loss_mask[: max_aligned_runtime + 1]
                 runtime_length = max_aligned_runtime
-                stats["num_truncated_to_cp_alignment"] = (
-                    stats.get("num_truncated_to_cp_alignment", 0) + 1
-                )
-            
+                stats["num_truncated_to_cp_alignment"] = stats.get("num_truncated_to_cp_alignment", 0) + 1
+
+            # The first stored token is never a next-token target. Check after
+            # both truncations, which can remove every trainable assistant token.
+            if not any(loss_mask[1:]):
+                stats["num_zero_target_sequences"] += 1
+                continue
+
             # Pad the runtime subsequence to a multiple of 16.
             padding_length = (-runtime_length) % alignment
             if padding_length:
                 input_ids.extend([tokenizer.eos_token_id] * padding_length)
                 loss_mask.extend([0] * padding_length)
-            
+
             writer.append(input_ids, loss_mask)
             stats["num_output_sequences"] += 1
 
@@ -453,7 +459,7 @@ def process_chat_sft_parquet_from_spool_core(
             import pyarrow as pa
 
             protocol = getattr(output_fs, "protocol", None)
-            if isinstance(protocol, (tuple, list)):
+            if isinstance(protocol, tuple | list):
                 protocol = protocol[0] if protocol else None
             if protocol not in (None, "", "file", "local"):
                 pa_filesystem = pa.fs.PyFileSystem(pa.fs.FSSpecHandler(output_fs))

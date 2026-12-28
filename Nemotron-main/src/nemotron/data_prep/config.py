@@ -219,6 +219,8 @@ class ObservabilityConfig:
     wandb_download_log_interval_sec: int = 30
     pipeline_logging_interval_s: int = 30
     pipeline_stats_jsonl_path: str | None = None
+    console_progress: bool = True
+    """Add packing progress snapshots at pipeline_logging_interval_s, without replacing existing logs."""
 
 
 @dataclass(frozen=True)

@@ -664,6 +664,12 @@ class LoggerConfig(MTrainLoggerConfig):
     skip_train_metrics_log: bool = False
     """Skips logging of training metrics to all logging backends and to the console as well."""
 
+    progress_bar: bool = True
+    """Add rank-zero progress snapshots at log_interval, preserving existing metrics logs.
+
+    Skipped-update counters cover the current process run and restart at zero on resume.
+    """
+
     timing_log_level: Literal[-1, 0, 1, 2] = 0
     """Granularity level to measure and report timing.
     -1: To disable timing logging as the timer start from 0 and above.
