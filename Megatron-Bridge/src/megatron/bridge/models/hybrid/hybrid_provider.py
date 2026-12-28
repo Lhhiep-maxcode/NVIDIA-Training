@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Literal, Self
 
 import torch
+from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_inference_stack_spec as default_hybrid_inference_stack_spec,
 )
@@ -50,6 +51,25 @@ from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAMBA_CHUNK_SIZE = 128
+
+
+def _configure_default_moe_experts(stack_spec: ModuleSpec, config: "HybridModelProvider") -> ModuleSpec:
+    """Honor the expert GEMM selector for the default TE Hybrid stack.
+
+    MCore's shared default spec selects grouped experts at import time. Clone
+    it before applying a per-model override, and leave custom specs untouched.
+    Native sequential experts retain the distributed checkpoint mapping.
+    """
+    if stack_spec is not default_hybrid_stack_spec or not config.num_moe_experts or config.moe_grouped_gemm:
+        return stack_spec
+    configured_spec = copy.deepcopy(stack_spec)
+    configured_spec.submodules.moe_layer.submodules.mlp = get_moe_module_spec(
+        use_te=True,
+        num_experts=config.num_moe_experts,
+        moe_grouped_gemm=False,
+    )
+    logger.info("HYBRID_EXPERT_BACKEND selected=sequential moe_grouped_gemm=False")
+    return configured_spec
 
 
 def _configure_mamba_chunk_size(stack_spec: ModuleSpec, chunk_size: int) -> ModuleSpec:
@@ -272,6 +292,8 @@ class HybridModelProvider(TransformerConfig, ModelProviderMixin[MCoreHybridModel
                 resolved_spec = hybrid_stack_spec()
         else:
             resolved_spec = hybrid_stack_spec
+
+        resolved_spec = _configure_default_moe_experts(resolved_spec, self)
 
         if self.attention_backend in {AttnBackend.local, "local"}:
             from megatron.core.transformer.dot_product_attention import DotProductAttention
