@@ -725,6 +725,7 @@ def training_log(
     # Advanced, skipped, and Nan iterations.
     advanced_iters_key = "advanced iterations"
     skipped_iters_key = "skipped iterations"
+    total_skipped_iters_key = "total skipped iterations"
     nan_iters_key = "nan iterations"
     # Advanced iterations.
     if not skipped_iter:
@@ -734,6 +735,8 @@ def training_log(
             total_loss_dict[advanced_iters_key] = 0
     # Skipped iterations.
     total_loss_dict[skipped_iters_key] = total_loss_dict.get(skipped_iters_key, 0) + skipped_iter
+    # Keep a launch-wide count when the interval counters are reset below.
+    total_loss_dict[total_skipped_iters_key] = total_loss_dict.get(total_skipped_iters_key, 0) + skipped_iter
     got_nan = False
     for key in loss_dict:
         if not skipped_iter:
@@ -1186,7 +1189,7 @@ def training_log(
         log_string += f" learning rate: {learning_rate:.6E} |"
         log_string += f" global batch size: {batch_size:5d} |"
         for key in total_loss_dict:
-            if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]:
+            if key not in [advanced_iters_key, skipped_iters_key, total_skipped_iters_key, nan_iters_key]:
                 avg = total_loss_dict[key].item() / float(max(1, total_loss_dict[advanced_iters_key]))
                 if avg >= 0.0:
                     log_string += " {}: {:.6E} |".format(key, avg)
@@ -1201,6 +1204,7 @@ def training_log(
         if log_max_attention_logit is not None:
             log_string += f" max attention logit: {log_max_attention_logit:.3f} |"
         log_string += " number of skipped iterations: {:3d} |".format(total_loss_dict[skipped_iters_key])
+        log_string += " total skipped steps since launch: {:d} |".format(total_loss_dict[total_skipped_iters_key])
         log_string += " number of nan iterations: {:3d} |".format(total_loss_dict[nan_iters_key])
         total_loss_dict[advanced_iters_key] = 0
         total_loss_dict[skipped_iters_key] = 0
