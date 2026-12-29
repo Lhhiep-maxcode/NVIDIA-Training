@@ -263,6 +263,7 @@ def setup_sft_run(
         "tokenizer": resolved_tokenizer,
         "output": {
             "format": "packed_sft_parquet",
+            "skip_zero_loss_after_truncation": True,  # Distinguish cached runs before this filter.
             "num_shards": int(num_shards),
             "dtype": dtype,
             "messages_field": messages_field_default,
@@ -372,6 +373,7 @@ def finalize_sft_run(
             "total_errors": 0,
             "total_truncated": 0,
             "total_empty_after_masking": 0,
+            "total_skipped_zero_loss_after_truncation": 0,
         }
         for receipt in dataset_receipts.completed:
             st = receipt.get("stats", {}) or {}
@@ -385,6 +387,9 @@ def finalize_sft_run(
             stats["total_errors"] += int(st.get("num_errors", 0) or 0)
             stats["total_truncated"] += int(st.get("num_truncated", 0) or 0)
             stats["total_empty_after_masking"] += int(st.get("num_empty_after_masking", 0) or 0)
+            stats["total_skipped_zero_loss_after_truncation"] += int(
+                st.get("num_skipped_zero_loss_after_truncation", 0) or 0
+            )
             files = receipt.get("files", {}) or {}
             stats["total_parquet_bytes"] += int(((files.get("parquet") or {}).get("bytes", 0)) or 0)
         dataset_stats[d.name] = stats

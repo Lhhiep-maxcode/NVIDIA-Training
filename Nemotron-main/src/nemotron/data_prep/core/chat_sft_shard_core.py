@@ -20,6 +20,7 @@ import json
 import logging
 import time
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +201,7 @@ def process_chat_sft_spool_core(
         "num_filtered": 0,
         "num_validation_errors": 0,
         "num_truncated": 0,  # truncation due to max_doc_tokens
+        "num_skipped_zero_loss_after_truncation": 0,
         "num_errors": 0,
         "num_empty_after_masking": 0,  # rows with no trainable assistant turn
     }
@@ -266,28 +268,27 @@ def process_chat_sft_spool_core(
             if not input_ids:
                 continue
 
-            if max_doc_tokens and len(input_ids) > max_doc_tokens:
+            original_length = len(input_ids)
+            if max_doc_tokens and original_length > max_doc_tokens:
                 input_ids = input_ids[:max_doc_tokens]
                 loss_mask = loss_mask[:max_doc_tokens]
                 stats["num_truncated"] += 1
-                
+
             # HARD CODE - HUYPQ51, NEMOTRON ... thanks for this shit, HAIZZZZZ
             # Hardcoded for CP=8, TP=2, sequence_parallel=True.
             # alignment = LCM(2 * CP, CP * TP) = 16
             alignment = 16
-            
+
             if tokenizer.eos_token_id is None:
                 raise ValueError("Tokenizer must have eos_token_id for CP alignment")
-            
+
             # The existing packer counts stored tokens, while runtime removes one token
             # from every subsequence. Therefore the largest aligned runtime that still
             # fits in a stored pack of pack_size is pack_size - alignment.
             max_aligned_runtime = ((pack_size - 1) // alignment) * alignment
-            
+
             runtime_length = len(input_ids) - 1
-            if runtime_length <= 0:
-                return
-            
+
             # Truncate sequences that cannot fit while preserving alignment.
             if runtime_length > max_aligned_runtime:
                 input_ids = input_ids[: max_aligned_runtime + 1]
@@ -296,13 +297,20 @@ def process_chat_sft_spool_core(
                 stats["num_truncated_to_cp_alignment"] = (
                     stats.get("num_truncated_to_cp_alignment", 0) + 1
                 )
-            
+
+            # Packing uses next-token labels, so the first mask entry cannot contribute loss.
+            if len(input_ids) < original_length and not any(islice(loss_mask, 1, None)):
+                stats["num_skipped_zero_loss_after_truncation"] += 1
+                continue
+            if runtime_length <= 0:
+                continue
+
             # Pad the runtime subsequence to a multiple of 16.
             padding_length = (-runtime_length) % alignment
             if padding_length:
                 input_ids.extend([tokenizer.eos_token_id] * padding_length)
                 loss_mask.extend([0] * padding_length)
-            
+
             writer.append(input_ids, loss_mask)
             stats["num_output_sequences"] += 1
 
@@ -374,7 +382,7 @@ def process_chat_sft_parquet_from_spool_core(
     """Two-pass pack from a SequenceSpool and write packed Parquet (receipt-free).
 
     This function:
-      1) reads SequenceSpool lengths
+      1) reads SequenceSpool lengths and filters oversized sequences with no surviving labels
       2) computes a packing assignment (bin_id -> seq indices)
       3) materializes each bin into numpy arrays
       4) writes shard_{i:06d}.parquet using ParquetShardWriter
@@ -415,20 +423,35 @@ def process_chat_sft_parquet_from_spool_core(
 
     try:
         _, lengths = reader.load_offsets_and_lengths()
-        num_sequences = int(lengths.shape[0])
-
         lengths_i64 = lengths.astype(np.int64, copy=False)
         lengths_clamped = np.minimum(lengths_i64, int(pack_size))
-        num_truncated_to_pack_size = int((lengths_i64 > int(pack_size)).sum())
+        oversized_indices = np.flatnonzero(lengths_i64 > pack_size).tolist()
+        skipped_indices: list[int] = []
+        for spool_index in oversized_indices:
+            _, loss_mask = reader.read_sequence(spool_index)
+            if not loss_mask[1:pack_size].any():
+                skipped_indices.append(spool_index)
+
+        retained_indices = None
+        if skipped_indices:
+            keep = np.ones(lengths.size, dtype=bool)
+            keep[skipped_indices] = False
+            retained_indices = np.flatnonzero(keep).tolist()
+            lengths_clamped = lengths_clamped[keep]
+
+        num_sequences = int(lengths_clamped.size)
         total_tokens = int(lengths_clamped.sum())
 
         if num_sequences > 0:
             packer = get_packer(algorithm, pack_size, seed=seed)
             bins, _ = packer.pack([int(x) for x in lengths_clamped.tolist()])
+            if retained_indices is not None:
+                # The packer indexes the filtered lengths, while the reader indexes the spool.
+                bins = [[retained_indices[i] for i in bin_indices] for bin_indices in bins]
         else:
             bins = []
 
-        assignment = BinAssignment.from_bins(bins=bins, num_sequences=num_sequences)
+        assignment = BinAssignment.from_bins(bins=bins, num_sequences=int(lengths.size))
         num_bins = int(assignment.num_bins)
 
         packing_factor = round(num_sequences / num_bins, 2) if num_bins else 0.0
@@ -494,11 +517,16 @@ def process_chat_sft_parquet_from_spool_core(
         except Exception:
             parquet_bytes = 0
 
+        num_skipped_zero_loss = len(skipped_indices) + int(
+            tokenization_stats.get("num_skipped_zero_loss_after_truncation", 0) or 0
+        )
         stats: dict[str, Any] = {
+            **tokenization_stats,
             "num_sequences": num_sequences,
             "num_packed_sequences": num_bins,
             "total_tokens": total_tokens,
-            "num_truncated_to_pack_size": num_truncated_to_pack_size,
+            "num_truncated_to_pack_size": len(oversized_indices),
+            "num_skipped_zero_loss_after_truncation": num_skipped_zero_loss,
             "packing": {
                 "pack_size": int(pack_size),
                 "algorithm": str(algorithm),
@@ -509,7 +537,6 @@ def process_chat_sft_parquet_from_spool_core(
                 "parquet_compression": str(parquet_compression),
                 "writer": writer_result,
             },
-            **tokenization_stats,
         }
 
         files_metadata: dict[str, Any] = {
