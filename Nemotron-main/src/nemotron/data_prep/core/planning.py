@@ -141,13 +141,17 @@ def _redistribute_with_row_splitting(
         for j in range(remaining):
             floor_shares[fractional_parts[j][1]] += 1
     elif remaining < 0:
-        # Over-allocated due to max(1,...) floors — trim from smallest files
-        fractional_parts = [(raw_shares[i] - floor_shares[i], i) for i in range(len(sorted_files))]
-        fractional_parts.sort(key=lambda x: (x[0], x[1]))
-        for j in range(-remaining):
-            idx = fractional_parts[j][1]
-            if floor_shares[idx] > 1:
-                floor_shares[idx] -= 1
+        # Over-allocated due to max(1, ...) floors — trim shards back from files that
+        # still have more than one shard, always taking from the one most
+        # over-allocated relative to its proportional share. Recompute candidates
+        # each round so the trim spreads instead of draining a single file, and
+        # stop only once the total matches num_shards.
+        excess = -remaining
+        while excess > 0:
+            candidates = [i for i in range(len(sorted_files)) if floor_shares[i] > 1]
+            idx = min(candidates, key=lambda i: (raw_shares[i] - floor_shares[i], i))
+            floor_shares[idx] -= 1
+            excess -= 1
 
     shard_cursor = 0
     for file_idx, f in enumerate(sorted_files):
